@@ -1,20 +1,25 @@
 import streamlit as st
+from streamlit.components.v1 import html as embed_html
 import os
 import sys
 import math
-import json
 import tempfile
+from base64 import b64encode
 from datetime import datetime
+from html import escape
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import List, Dict
 from enum import Enum
 
-from calibration import create_marker_png, detect_scale
+from inspection_report import build_inspection_pdf
 from crack_ml import predict_image, save_high_confidence_candidate
 
 # Try to import PIL
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
+    from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter, ImageEnhance
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
@@ -687,6 +692,7 @@ class ImageAnalyzer:
         self.edge_threshold = 30
 
     def analyze_image(self, image_path):
+        self.preview_hotspot = None
         if not PIL_AVAILABLE:
             return {"error": "Pillow not installed", "success": False}
         try:
@@ -819,6 +825,10 @@ class ImageAnalyzer:
                 if len(coords) > 0:
                     y_min, x_min = coords.min(axis=0)
                     y_max, x_max = coords.max(axis=0)
+                    if largest_pixels > 1:
+                        midpoint = ((y_min + y_max) / 2, (x_min + x_max) / 2)
+                        y, x = coords[np.argmin(np.sum((coords - midpoint) ** 2, axis=1))]
+                        self.preview_hotspot = ((float(x) + .5) / width, (float(y) + .5) / height)
                     bbox_width = x_max - x_min
                     bbox_height = y_max - y_min
                     aspect_ratio = bbox_height / max(bbox_width, 1)
@@ -966,99 +976,10 @@ class ImageAnalyzer:
 # =============================================================================
 # STREAMLIT UI
 # =============================================================================
-st.set_page_config(page_title="Wall Crack Analyzer", page_icon="🏠", layout="wide")
-
-st.title("🏠 Wall Crack Analyzer")
-st.markdown("Upload a photo of a wall crack and get a professional structural analysis with repair recommendations.")
-st.markdown("---")
-
-# Sidebar
-st.sidebar.header("About")
-st.sidebar.info("""
-This tool uses real computer vision (Sobel edge detection, PCA orientation analysis) 
-to identify crack types based on structural engineering data.
-
-**Data Sources:**
-- The Basement Guide
-- JLB Foundation & Waterproofing
-- Mainmark (underpinning costs)
-- AquaGuard Injection
-- Dalinghaus Construction
-
-**Disclaimer:** This is NOT a substitute for professional structural assessment.
-Always consult a licensed structural engineer for definitive evaluation.
-""")
-
-st.sidebar.header("How to Use")
-st.sidebar.markdown("""
-1. Upload a clear photo of the crack
-2. Select wall material type
-3. Click **Analyze Crack**
-4. Review the detailed report
-""")
-
-# Main content
-col1, col2 = st.columns([1, 1])
-
-with col1:
-    st.subheader("📷 Add Crack Image")
-    # This native file chooser asks the device for an image only after the user
-    # clicks it. On phones, the browser/device normally offers Camera or Gallery;
-    # on desktops it opens the normal file picker. No camera stream is requested
-    # or kept open by the app.
-    image_file = st.file_uploader(
-        "Upload / Capture Image",
-        type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
-        key="crack_image_input",
-        help="Tap to choose a photo. Your phone may offer Camera or Gallery. Keep the camera square to the wall."
-    )
-    if image_file is not None:
-        try:
-            image_file.seek(0)
-            image_preview = Image.open(image_file)
-            st.success(f"Image ready: {image_file.name}")
-            st.image(image_preview, caption="Image queued for analysis", use_container_width=True)
-            # Image.open advances the uploaded stream; rewind it before the
-            # shared analysis pipeline reads and saves the file.
-            image_file.seek(0)
-        except Exception:
-            st.error("The captured image could not be opened. Please try another photo in JPG or PNG format.")
-
-    wall_material = st.selectbox(
-        "Wall Material",
-        ["Unknown", "Concrete (poured foundation)", "Brick / Block (masonry)", "Plaster / Drywall (interior)"],
-        index=0
-    )
-
-    material_map = {
-        "Unknown": "unknown",
-        "Concrete (poured foundation)": "concrete",
-        "Brick / Block (masonry)": "brick_block",
-        "Plaster / Drywall (interior)": "plaster_drywall"
-    }
-
-    st.caption("For an actual millimetre width, print the calibration marker at its stated size and place it flat beside the crack.")
-    marker_side_mm = st.number_input("Printed marker side (mm)", min_value=10.0, max_value=200.0, value=50.0, step=1.0)
-    marker_png = create_marker_png()
-    if marker_png:
-        st.download_button(
-            "Download calibration marker",
-            data=marker_png,
-            file_name="wall-crack-scale-marker.png",
-            mime="image/png",
-            help="Print this square at exactly the selected side length. Keep it in the same wall plane as the crack."
-        )
-
-    analyze_btn = st.button("🔍 Analyze Crack", type="primary", use_container_width=True)
-
-# Analysis
-if image_file is not None and analyze_btn:
-    with st.spinner("Analyzing crack image... This may take a few seconds."):
-        # Save uploaded file to an OS-safe temporary location.
-        img = Image.open(image_file)
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as temp_file:
-            temp_path = temp_file.name
-        img.convert("RGB").save(temp_path, "PNG")
+def analyze_photo(photo: "Image.Image") -> dict:
+    with tempfile.TemporaryDirectory() as directory:
+        temp_path = str(Path(directory) / "crack.png")
+        photo.convert("RGB").save(temp_path, "PNG")
 
         # Run analysis
         analyzer = ImageAnalyzer()
@@ -1080,242 +1001,462 @@ if image_file is not None and analyze_btn:
             ml_classification["estimated_width_mm"] = None
             result["classification"] = ml_classification
 
+
         if not result.get("success", False):
-            st.error(f"Analysis failed: {result.get('error', 'Unknown error')}")
+            return result
+
+        classification = result["classification"]
+
+        # No user confirmation is requested. High-confidence predictions are
+        # collected privately for a future offline retraining run.
+        if classification.get("model_version"):
+            save_high_confidence_candidate(temp_path, classification)
+
+        result["preview_hotspot"] = analyzer.preview_hotspot
+        result["generated_at"] = datetime.now()
+        return result
+
+
+@st.dialog("Inspection report", width="large")
+def render_report(result: dict, wall_material: str, report_pdf: bytes) -> None:
+    classification = result["classification"]
+    features = result["features"]
+    generated_at = result["generated_at"]
+    crack_type = classification["primary_type"]
+    confidence = classification["primary_confidence"]
+    kb = CRACK_KNOWLEDGE_BASE.get(crack_type, CRACK_KNOWLEDGE_BASE["hairline_shrinkage"])
+    severity = kb["severity"]
+    requires_professional_review = (
+        kb["professional_needed"] or classification.get("requires_professional_review", False)
+    )
+
+    with st.container(border=True, key="report-summary"):
+        st.caption(f"{wall_material} · {generated_at:%d %b %Y, %H:%M}")
+        st.markdown(f"### {kb['name']}")
+        if kb["is_structural"]:
+            st.error("This pattern may indicate a structural issue. Arrange a professional assessment.")
+        elif requires_professional_review:
+            st.warning("The photo is inconclusive. Arrange a professional assessment before attempting repairs.")
         else:
-            classification = result["classification"]
-            features = result["features"]
-            calibration = detect_scale(temp_path, marker_side_mm)
-            calibrated_width_mm = (
-                features.get("estimated_width_pixels", 0) * calibration.mm_per_pixel
-                if calibration.available else None
-            )
-            classification["calibrated_width_mm"] = calibrated_width_mm
-            classification["calibration_message"] = calibration.message
-            crack_type = classification["primary_type"]
-            confidence = classification["primary_confidence"]
+            st.success("The photo suggests a non-structural crack.")
 
-            # No user confirmation is requested. High-confidence predictions are
-            # collected privately for a future offline retraining run.
-            queued_for_retraining = (
-                save_high_confidence_candidate(temp_path, classification)
-                if classification.get("model_version") else False
-            )
+        severity_col, confidence_col = st.columns(2)
+        severity_col.metric("Severity", severity.value)
+        confidence_col.metric("Classification confidence", f"{confidence:.0%}")
+        if classification.get("model_version"):
+            st.caption(f"Local model · {classification['model_version']}")
 
-            kb = CRACK_KNOWLEDGE_BASE.get(crack_type, {})
-            if not kb:
-                kb = CRACK_KNOWLEDGE_BASE["hairline_shrinkage"]
-            requires_professional_review = (
-                kb.get("professional_needed", False)
-                or classification.get("requires_professional_review", False)
-            )
+    findings_tab, repairs_tab, technical_tab, export_tab = st.tabs(
+        ["Findings", "Repair options", "Technical details", "Export report"]
+    )
+    with findings_tab:
+        with st.container(border=True, key="report-findings"):
+            st.markdown("### Recommended action")
+            urgency = kb["urgency"]
+            if requires_professional_review and not (kb["professional_needed"] or kb["is_structural"]):
+                urgency = "Arrange a professional assessment before attempting repairs."
+            st.info(urgency)
+            st.markdown("### Monitoring")
+            st.write(kb["monitoring"])
+            for title, items in (("Possible causes", kb["causes"]), ("Identification clues", kb["symptoms"])):
+                with st.expander(title):
+                    st.markdown("\n".join(f"- {item}" for item in items))
 
-            # Severity color
-            severity = kb.get("severity", SeverityLevel.LOW)
-            severity_colors = {
-                SeverityLevel.LOW: "🟢",
-                SeverityLevel.MODERATE: "🟡",
-                SeverityLevel.HIGH: "🟠",
-                SeverityLevel.VERY_HIGH: "🔴",
-                SeverityLevel.CRITICAL: "⛔"
+    with repairs_tab:
+        with st.container(border=True, key="report-repairs"):
+            st.markdown("### Repair options")
+            st.write(f"**Estimated cost range** · {kb['cost_range']}")
+            if requires_professional_review:
+                st.warning("Get a professional structural evaluation before attempting repairs.")
+            for method in kb["repair_methods"]:
+                with st.expander(method["name"]):
+                    st.write(method["description"])
+                    st.write(f"**When to use** · {method['when_to_use']}")
+                    diy, pro = st.columns(2)
+                    diy.write(f"**DIY** · {'Yes' if method['diy_possible'] else 'No'}")
+                    diy.write(f"**DIY cost** · {method['diy_cost']}")
+                    pro.write(f"**Professional cost** · {method['professional_cost']}")
+                    pro.write(f"**Time** · {method.get('time_estimate', method.get('time', 'Unspecified'))}")
+                    st.write(f"**Effectiveness** · {method['effectiveness']}")
+                    st.write(f"**Materials** · {', '.join(method['materials'])}")
+                    st.markdown("\n".join(f"{index}. {step}" for index, step in enumerate(method["steps"], 1)))
+
+    with technical_tab:
+        with st.container(border=True, key="report-technical"):
+            st.markdown("### Classification scores")
+            st.caption("Higher scores indicate a closer match to the photo. The scores do not measure structural safety.")
+            scores = classification.get("all_scores", {})
+            if scores:
+                rows = []
+                for candidate, score in sorted(scores.items(), key=lambda item: item[1], reverse=True):
+                    label = escape(CRACK_KNOWLEDGE_BASE.get(candidate, {}).get("name", candidate))
+                    score = max(0.0, min(float(score), 1.0))
+                    rows.append(
+                        f'<li><span>{label}</span><strong>{score:.0%}</strong>'
+                        f'<div class="score-track" aria-hidden="true"><i style="width:{score:.1%}"></i></div></li>'
+                    )
+                st.html(f'<ul class="score-chart" aria-label="Crack pattern scores">{"".join(rows)}</ul>')
+            else:
+                st.caption("Individual pattern scores are unavailable for this inspection.")
+            with st.expander("Show analysis data"):
+                if classification.get("reasoning"):
+                    st.write(classification["reasoning"])
+                st.json(features)
+
+    with export_tab:
+        with st.container(border=True, key="report-export"):
+            st.markdown("### Download inspection report")
+            st.caption("Save a copy with the submitted photo, findings, and numbered next steps.")
+            render_pdf_download(report_pdf, "dialog")
+
+
+def render_pdf_download(report_pdf: bytes | None, location: str) -> None:
+    st.download_button(
+        "Download PDF report", report_pdf or b"", file_name="wall-crack-inspection.pdf",
+        mime="application/pdf", key=f"pdf_{location}", disabled=report_pdf is None,
+        on_click="ignore", type="primary", width="stretch",
+    )
+
+
+
+def render_wall_viewer(photo: "Image.Image", filename: str, result: dict | None = None) -> None:
+    preview = photo.convert("RGB")
+    preview.thumbnail((1600, 1600))
+    texture = BytesIO()
+    preview.save(texture, format="JPEG", quality=86)
+    relief = BytesIO()
+    shading = preview.convert("L")
+    shading.thumbnail((820, 820))
+    shading.filter(ImageFilter.EMBOSS).save(relief, format="JPEG", quality=80)
+    viewer = Path(__file__).with_name("wall_viewer.html").read_text(encoding="utf-8")
+    viewer = viewer.replace("__TEXTURE__", b64encode(texture.getvalue()).decode("ascii"))
+    viewer = viewer.replace("__RELIEF__", b64encode(relief.getvalue()).decode("ascii"))
+    viewer = viewer.replace("__ASPECT__", str(preview.width / preview.height))
+    tint = inspection_tint(result)
+    viewer = viewer.replace("__TINT__", tint)
+    hotspot = result.get("preview_hotspot") if result else None
+    pin = details = ""
+    if hotspot:
+        x, y = hotspot
+        classification = result["classification"]
+        crack = CRACK_KNOWLEDGE_BASE.get(classification["primary_type"], CRACK_KNOWLEDGE_BASE["hairline_shrinkage"])
+        pin = (
+            f'<button class="hotspot" type="button" style="left:{x:.1%};top:{y:.1%}" '
+            'aria-label="Show detected image region and guidance" aria-controls="hotspot-note" '
+            'aria-expanded="false">+</button>'
+        )
+        repair = crack["repair_methods"][0]["name"] if crack["repair_methods"] else ""
+        guidance = crack["urgency"] if tint != "low" or not repair else f"Repair option: {repair}."
+        details = f'<p class="note" id="hotspot-note" hidden>Highlighted area from the photo analysis. {escape(guidance)}</p>'
+    viewer = viewer.replace("__HOTSPOT__", pin).replace("__HOTSPOT_NOTE__", details)
+    viewer = viewer.replace("__FILENAME__", escape(filename, quote=True))
+    with st.container(key="photo-frame"):
+        embed_html(viewer, height=440, tab_index=0)
+
+
+def inspection_tint(result: dict | None) -> str:
+    if not result or not result.get("success"):
+        return "neutral"
+    classification = result["classification"]
+    crack = CRACK_KNOWLEDGE_BASE.get(classification["primary_type"], CRACK_KNOWLEDGE_BASE["hairline_shrinkage"])
+    if crack["is_structural"] or crack["severity"] in (SeverityLevel.HIGH, SeverityLevel.VERY_HIGH, SeverityLevel.CRITICAL):
+        return "urgent"
+    if crack["professional_needed"] or classification.get("requires_professional_review") or crack["severity"] == SeverityLevel.MODERATE:
+        return "review"
+    return "low"
+
+
+def render_analysis_status(slot, result: dict, wall_material: str, report_pdf: bytes | None = None) -> None:
+    with slot.container():
+        if not result.get("success"):
+            st.error(f"Analysis failed. {result.get('error', 'Try a clearer photo.')}")
+            return
+        classification = result["classification"]
+        crack = CRACK_KNOWLEDGE_BASE.get(classification["primary_type"], CRACK_KNOWLEDGE_BASE["hairline_shrinkage"])
+        tint = inspection_tint(result)
+        message = (
+            "Arrange a professional assessment."
+            if tint in ("urgent", "review") else crack["urgency"]
+        )
+        severity_level = list(SeverityLevel).index(crack["severity"]) + 1
+        severity_segments = "".join(
+            '<i class="filled"></i>' if index < severity_level else "<i></i>"
+            for index in range(len(SeverityLevel))
+        )
+        st.html(
+            f"""
+            <div class="analysis-result" data-risk="{tint}">
+              <div role="status">
+                <div class="analysis-state">Analysis complete</div>
+                <span class="result-label">Suggested type</span>
+                <strong>{escape(crack["name"])}</strong>
+                <span class="result-label">Severity · <span class="severity-pill">{escape(crack["severity"].value)}</span></span>
+                <div class="severity-meter" aria-hidden="true">{severity_segments}</div>
+                <span class="result-label">Classification confidence · {classification["primary_confidence"]:.0%}</span>
+                <meter class="confidence-meter" min="0" max="1" value="{classification["primary_confidence"]}" aria-label="Classification confidence"></meter>
+                <p>{escape(message)}</p>
+              </div>
+            </div>
+            """
+        )
+        if st.button("View full inspection report", key="open_inspection_report", type="primary", width="stretch"):
+            render_report(result, wall_material, report_pdf)
+
+
+def render_workspace() -> None:
+    intake, preview, result_panel = st.columns([1, 1.18, 1])
+    with intake:
+        with st.container(border=True, key="inspection-setup"):
+            st.subheader("1. Add a photo", anchor=False)
+            image_file = st.file_uploader(
+                "Wall photo",
+                type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
+                key="crack_image_input",
+                label_visibility="collapsed",
+            )
+            camera_photo = None
+            if st.toggle("Use camera", key="enable_wall_camera"):
+                camera_photo = st.camera_input("Take a wall photo", key="wall_camera")
+            materials = {
+                "Unknown": "Unknown",
+                "Concrete (poured foundation)": "Concrete",
+                "Brick / Block (masonry)": "Brick / block",
+                "Plaster / Drywall (interior)": "Plaster / drywall",
             }
-            sev_color = severity_colors.get(severity, "⚪")
+            wall_material = st.pills(
+                "Wall material",
+                list(materials),
+                default="Unknown",
+                format_func=materials.get,
+                help="Recorded as context in your inspection report.",
+            ) or "Unknown"
 
-            with col1:
-                st.subheader("📊 Analysis Results")
+            image_file = camera_photo if camera_photo is not None else image_file
+            photo = None
+            if image_file is not None:
+                try:
+                    with Image.open(BytesIO(image_file.getvalue())) as original:
+                        photo = ImageOps.exif_transpose(original)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    st.error("We could not open this photo. Try a different JPG or PNG file.")
+    with result_panel:
+        with st.container(border=True, key="inspection-result"):
+            st.subheader("3. Review findings", anchor=False)
+            status = st.empty()
+            analyze = st.button(
+                "Analyze crack", type="primary", width="stretch", disabled=photo is None
+            )
 
-                if classification.get("model_version"):
-                    st.caption(f"Classified by local trained model ({classification['model_version']}).")
-                elif queued_for_retraining:
-                    st.caption("This high-confidence upload was queued privately for future model improvement.")
+    inspection_key = None
+    if photo is not None:
+        inspection_key = (sha256(image_file.getvalue()).hexdigest(), wall_material)
+    saved = st.session_state.get("inspection_result")
+    if saved and saved[0] != inspection_key:
+        del st.session_state["inspection_result"]
+        saved = None
 
-                # Severity banner
-                if kb.get("is_structural", False):
-                    st.error("⚠️ STRUCTURAL CRACK DETECTED - Professional Help Required")
-                elif requires_professional_review:
-                    st.warning("⚠️ INCONCLUSIVE CRACK PATTERN - Professional assessment recommended before any repair")
-                else:
-                    st.success("✅ Non-Structural Crack - DIY Repair Possible")
+    if analyze and photo is not None:
+        status.markdown(
+            '<div class="analysis-running scan-active" role="status">'
+            '<span class="activity-dot" aria-hidden="true"></span>'
+            'Analyzing the crack pattern…</div>',
+            unsafe_allow_html=True,
+        )
+    elif saved:
+        render_analysis_status(status, saved[1], wall_material)
+    elif photo is not None:
+        status.caption("Photo ready. Select Analyze crack to run the screening.")
+    else:
+        status.caption("Add a photo to review the suggested crack type, severity, and next steps.")
 
-                # Key metrics
-                m1, m2, m3, m4 = st.columns(4)
-                with m1:
-                    st.metric("Crack Type", kb.get("name", crack_type)[:20])
-                with m2:
-                    st.metric("Severity", f"{sev_color} {severity.value}")
-                with m3:
-                    width_value = f"{calibrated_width_mm:.1f} mm" if calibrated_width_mm is not None else "Scale needed"
-                    st.metric("Apparent Crack Width", width_value)
-                with m4:
-                    st.metric("Analysis Confidence", f"{confidence*100:.0f}%")
+    with preview:
+        render_photo_panel(photo, filename=image_file.name if photo is not None else "")
 
-                st.caption(calibration.message)
-                if calibrated_width_mm is not None:
-                    st.caption("Measurement is approximate: the marker must be printed at the selected size and lie in the same plane as the crack.")
+    if analyze and photo is not None:
+        try:
+            result = analyze_photo(photo)
+        except (OSError, ValueError):
+            result = {"success": False, "error": "Try a different JPG or PNG file."}
+        if result.get("success"):
+            display_photo = photo.convert("RGB")
+            display_photo.thumbnail((1600, 1600))
+            st.session_state["completed_inspection"] = (
+                display_photo, photo.size, image_file.name, wall_material, result
+            )
+            st.session_state.pop("inspection_result", None)
+            for key in ("crack_image_input", "wall_camera", "enable_wall_camera"):
+                st.session_state.pop(key, None)
+        else:
+            st.session_state["inspection_result"] = (inspection_key, result)
+        st.rerun()
 
-                st.markdown("---")
 
-                # Urgency
-                st.subheader("⏰ Urgency")
-                st.info(kb.get("urgency", "Monitor"))
+def render_photo_panel(photo, filename="", result=None, original_size=None) -> None:
+    with st.container(border=True, key="inspection-preview"):
+        st.subheader("2. Inspect the photo", anchor=False)
+        if photo is None:
+            st.html(
+                """
+                <div class="photo-empty">
+                  <div class="empty-model" aria-hidden="true"></div>
+                  <strong>Your photo appears here</strong>
+                  <span>Upload a photo to examine the crack in 3D or view the original in 2D.</span>
+                </div>
+                """
+            )
+            return
+        width, height = original_size or photo.size
+        st.caption(f"{filename} · {width:,} × {height:,} px")
+        render_wall_viewer(photo, filename, result)
 
-                # Causes
-                st.subheader("🔍 Root Causes")
-                for cause in kb.get("causes", []):
-                    st.markdown(f"• {cause}")
 
-                # Symptoms
-                st.subheader("📋 Identification Symptoms")
-                for symptom in kb.get("symptoms", []):
-                    st.markdown(f"• {symptom}")
+def reset_completed_inspection() -> None:
+    st.session_state.pop("completed_inspection", None)
+    st.session_state.pop("inspection_pdf", None)
 
-                # Monitoring
-                st.subheader("👁️ Monitoring Advice")
-                st.warning(kb.get("monitoring", "Monitor periodically."))
 
-                # Cost
-                st.subheader("💰 Estimated Cost")
-                st.markdown(f"**Range:** {kb.get('cost_range', 'Unknown')}")
+def render_completed_inspection(completed, report_pdf: bytes) -> None:
+    photo, original_size, filename, wall_material, result = completed
+    intake, viewer, summary = st.columns([1, 1.18, 1])
+    with intake:
+        with st.container(border=True, key="inspection-setup"):
+            st.subheader("1. Add a photo", anchor=False)
+            st.caption(f"Wall material: {wall_material}")
+            st.button("Start new inspection", width="stretch", on_click=reset_completed_inspection)
+    with viewer:
+        render_photo_panel(photo, filename, result, original_size)
+    with summary:
+        with st.container(border=True, key="inspection-result"):
+            st.subheader("3. Review findings", anchor=False)
+            render_analysis_status(st.empty(), result, wall_material, report_pdf)
 
-                if requires_professional_review:
-                    st.error("🚨 This crack requires professional structural evaluation. Do not attempt DIY repair.")
-                else:
-                    st.success("✅ DIY repair is feasible. Follow the repair methods below.")
 
-            with col2:
-                st.subheader("🖼️ Uploaded Image")
-                st.image(img, use_container_width=True)
+def render_reference() -> None:
+    for data in CRACK_KNOWLEDGE_BASE.values():
+        with st.expander(data["name"]):
+            direction = data["direction"].value.replace("_", " ").title()
+            severity = data["severity"].value
+            width_min, width_max = data["width_range_mm"]
+            st.write(f"**{severity} severity** · {direction} · Typical width {width_min:g}–{width_max:g} mm")
+            structural = "Yes" if data["is_structural"] else "No"
+            diy = "No" if data["professional_needed"] else "Yes"
+            st.write(f"**Structural** · {structural}  **DIY possible** · {diy}")
+            st.write(data["urgency"])
+            st.markdown("\n".join(f"- {symptom}" for symptom in data["symptoms"]))
+            st.write(f"**Estimated cost range** · {data['cost_range']}")
 
-                # Technical details
-                with st.expander("🔧 Technical Analysis Details"):
-                    st.json(features)
-                    st.markdown(f"**Classification Reasoning:** {classification.get('reasoning', '')}")
-                    st.markdown("**Confidence Scores:**")
-                    for ctype, score in classification.get("all_scores", {}).items():
-                        kb_name = CRACK_KNOWLEDGE_BASE.get(ctype, {}).get("name", ctype)
-                        st.progress(score, text=f"{kb_name}: {score*100:.0f}%")
 
-                # Repair methods
-                st.subheader("🔨 Repair Solutions")
-                for idx, method in enumerate(kb.get("repair_methods", []), 1):
-                    with st.expander(f"Method {idx}: {method['name']}"):
-                        st.markdown(f"**Description:** {method['description']}")
-                        st.markdown(f"**When to Use:** {method['when_to_use']}")
+def render_classic_header() -> None:
+    st.html(
+        """
+        <header class="site-nav">
+          <a class="wordmark" href="#top"><span class="wordmark-icon" aria-hidden="true"></span>Wall Crack Analyzer</a>
+          <nav aria-label="Site navigation">
+            <a href="#how-it-works">How it works</a>
+            <a href="#analyzer">Inspection</a>
+            <a href="#report">Report</a>
+            <a href="#crack-guide">Crack guide</a>
+            <a class="button-link primary-link" href="#analyzer">Start an inspection</a>
+          </nav>
+        </header>
+        <section class="inspection-header" id="top">
+          <div>
+            <p class="inspection-brand">Photo-based crack screening</p>
+            <h1>Understand what your wall crack may indicate.</h1>
+            <p class="hero-description">Upload a wall photo, examine it in 3D, and get suggested findings and practical next steps.</p>
+            <div class="hero-actions">
+              <a class="button-link primary-link" href="#analyzer">Upload a photo</a>
+              <a class="button-link" href="#crack-guide">Browse crack patterns</a>
+            </div>
+          </div>
+          <figure class="hero-figure">
+            <div class="illustration">
+              <span class="sample-label sample-type">Illustrative hairline crack</span>
+              <div class="hero-slab" aria-hidden="true"><span class="hero-scan"></span></div>
+              <span class="sample-label sample-confidence">Surface detail</span>
+            </div>
+            <figcaption>Example surface. The 3D view illustrates appearance, not depth.</figcaption>
+          </figure>
+        </section>
+        """
+    )
 
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            st.markdown(f"**DIY Possible:** {'✅ Yes' if method['diy_possible'] else '❌ No'}")
-                            st.markdown(f"**DIY Cost:** {method['diy_cost']}")
-                        with c2:
-                            st.markdown(f"**Professional Cost:** {method['professional_cost']}")
-                            st.markdown(f"**Time:** {method.get('time_estimate', method.get('time', 'Not specified'))}")
 
-                        st.markdown(f"**Effectiveness:** {method['effectiveness']}")
-                        st.markdown(f"**Materials:** {', '.join(method['materials'])}")
+def render_overview(report_pdf: bytes | None) -> None:
+    st.html(
+        """
+        <section class="page-section tinted-section" id="how-it-works">
+          <h2>How an inspection works</h2>
+          <div class="feature-grid">
+            <article><span>01</span><h3>Add a photo</h3><p>Upload or use the camera, then choose the wall material.</p></article>
+            <article><span>02</span><h3>Inspect</h3><p>Zoom, pan, and rotate the slab, or switch to the 2D photo.</p></article>
+            <article><span>03</span><h3>Analyze</h3><p>See the suggested crack type, severity, and classification confidence.</p></article>
+            <article><span>04</span><h3>Review and export</h3><p>Save your photo, findings, and a step-by-step checklist in one PDF.</p></article>
+          </div>
+        </section>
+        """
+    )
+    with st.container(key="report-overview"):
+        heading, downloads = st.columns([1, 1])
+        with heading:
+            st.html('<h2 class="section-heading" id="report">Your report</h2>')
+        with downloads:
+            render_pdf_download(report_pdf, "overview")
+        st.html("""
+          <div class="feature-grid report-grid">
+            <article><h3>Possible causes</h3><p>What might explain the visible crack pattern.</p></article>
+            <article><h3>Urgency</h3><p>What to monitor and when to ask for professional review.</p></article>
+            <article><h3>Monitoring</h3><p>What changes to watch for and when to recheck.</p></article>
+            <article><h3>Repair options</h3><p>Common approaches and when professional help is recommended.</p></article>
+          </div>
+        """)
 
-                        st.markdown("**Steps:**")
-                        for j, step in enumerate(method['steps'], 1):
-                            st.markdown(f"{j}. {step}")
 
-                # Download report
-                st.markdown("---")
-                st.subheader("📥 Download Report")
+def render_guide_cards() -> None:
+    patterns = (
+        ("Hairline", "Often shrinkage or finish movement.", "hairline"),
+        ("Stair-step", "Follows mortar joints in masonry.", "stair"),
+        ("Horizontal", "Can signal pressure or lateral load.", "horizontal"),
+        ("Vertical", "Often thermal or settlement related.", "vertical"),
+    )
+    cards = "".join(
+        f'<article><div class="pattern-sample {style}" aria-hidden="true"></div>'
+        f'<h3>{title}</h3><p>{description}</p></article>'
+        for title, description, style in patterns
+    )
+    st.html(f'<h2 class="section-heading" id="crack-guide">Guide to crack patterns</h2><div class="feature-grid guide-grid">{cards}</div>')
 
-                # Generate text report
-                report_lines = []
-                report_lines.append("=" * 70)
-                report_lines.append("WALL CRACK ANALYSIS REPORT")
-                report_lines.append("=" * 70)
-                report_lines.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-                report_lines.append(f"Confidence: {confidence*100:.1f}%")
-                report_lines.append("")
-                report_lines.append(f"CRACK TYPE: {kb.get('name', crack_type)}")
-                report_lines.append(f"SEVERITY: {severity.value}")
-                report_lines.append(
-                    "STRUCTURAL: PROFESSIONAL REVIEW RECOMMENDED"
-                    if requires_professional_review
-                    else f"STRUCTURAL: {'YES' if kb.get('is_structural') else 'No'}"
-                )
-                report_lines.append(
-                    f"APPARENT CRACK WIDTH: {calibrated_width_mm:.1f} mm (marker-calibrated)"
-                    if calibrated_width_mm is not None
-                    else "CRACK WIDTH: Requires an in-photo calibration marker for a reliable millimetre measurement"
-                )
-                report_lines.append(f"URGENCY: {kb.get('urgency', 'Monitor')}")
-                report_lines.append("")
-                report_lines.append("CAUSES:")
-                for c in kb.get('causes', []):
-                    report_lines.append(f"  - {c}")
-                report_lines.append("")
-                report_lines.append("SYMPTOMS:")
-                for s in kb.get('symptoms', []):
-                    report_lines.append(f"  - {s}")
-                report_lines.append("")
-                report_lines.append("REPAIR METHODS:")
-                for m in kb.get('repair_methods', []):
-                    report_lines.append(f"\n  {m['name']}")
-                    report_lines.append(f"  DIY: {'Yes' if m['diy_possible'] else 'No'} | Cost: {m['diy_cost']} | Pro: {m['professional_cost']}")
-                    report_lines.append(f"  Time: {m.get('time_estimate', m.get('time', 'Not specified'))} | Effectiveness: {m['effectiveness']}")
-                report_lines.append("")
-                report_lines.append(f"MONITORING: {kb.get('monitoring', '')}")
-                report_lines.append(f"COST RANGE: {kb.get('cost_range', 'Unknown')}")
-                report_lines.append("")
-                report_lines.append("DISCLAIMER: This analysis is based on image processing and structural")
-                report_lines.append("engineering knowledge. NOT a substitute for professional assessment.")
-                report_lines.append("=" * 70)
 
-                report_text = "\n".join(report_lines)
+st.set_page_config(page_title="Wall Crack Analyzer", layout="wide")
+st.html(Path(__file__).with_name("inspection.css"))
+if "design" in st.query_params:
+    del st.query_params["design"]
 
-                st.download_button(
-                    label="📄 Download Text Report",
-                    data=report_text,
-                    file_name="crack_analysis_report.txt",
-                    mime="text/plain"
-                )
+completed = st.session_state.get("completed_inspection")
+report_pdf = None
+if completed:
+    report_pdf = st.session_state.get("inspection_pdf")
+    if report_pdf is None:
+        photo, _, _, wall_material, result = completed
+        crack_type = result["classification"]["primary_type"]
+        crack = CRACK_KNOWLEDGE_BASE.get(crack_type, CRACK_KNOWLEDGE_BASE["hairline_shrinkage"])
+        report_pdf = build_inspection_pdf(photo, wall_material, result, crack)
+        st.session_state["inspection_pdf"] = report_pdf
 
-                # JSON report
-                json_data = {
-                    "crack_type": crack_type,
-                    "crack_name": kb.get("name", crack_type),
-                    "severity": severity.value,
-                    "is_structural": kb.get("is_structural", False),
-                    "professional_review_recommended": requires_professional_review,
-                    "estimated_width_mm": calibrated_width_mm,
-                    "width_estimate_note": calibration.message,
-                    "confidence": confidence,
-                    "urgency": kb.get("urgency", ""),
-                    "causes": kb.get("causes", []),
-                    "symptoms": kb.get("symptoms", []),
-                    "repair_methods": kb.get("repair_methods", []),
-                    "cost_range": kb.get("cost_range", ""),
-                    "professional_needed": requires_professional_review,
-                    "monitoring": kb.get("monitoring", ""),
-                    "image_features": features,
-                    "timestamp": datetime.now().isoformat()
-                }
+render_classic_header()
 
-                st.download_button(
-                    label="📊 Download JSON Report",
-                    data=json.dumps(json_data, indent=2),
-                    file_name="crack_analysis_report.json",
-                    mime="application/json"
-                )
+with st.container(key="analyzer-section"):
+    st.html('<h2 class="section-heading" id="analyzer">Inspect a wall crack</h2>')
+    if completed:
+        render_completed_inspection(completed, report_pdf)
+    else:
+        render_workspace()
 
-elif image_file is None and analyze_btn:
-    st.warning("Please upload an image or take a camera photo first.")
+render_overview(report_pdf)
 
-# Reference guide at bottom
-st.markdown("---")
-st.subheader("📚 Crack Type Reference Guide")
+with st.container(key="guide-section"):
+    render_guide_cards()
+    with st.expander("View the full crack reference"):
+        render_reference()
 
-ref_cols = st.columns(4)
-crack_types = list(CRACK_KNOWLEDGE_BASE.items())
-for i, (key, data) in enumerate(crack_types):
-    with ref_cols[i % 4]:
-        with st.expander(data["name"][:30]):
-            st.markdown(f"**Direction:** {data['direction'].value}")
-            st.markdown(f"**Severity:** {data['severity'].value}")
-            st.markdown(f"**Width:** {data['width_range_mm'][0]:.1f} - {data['width_range_mm'][1]:.1f} mm")
-            st.markdown(f"**Structural:** {'Yes' if data['is_structural'] else 'No'}")
-            st.markdown(f"**Cost:** {data['cost_range']}")
-            st.markdown(f"**DIY Possible:** {'No' if data['professional_needed'] else 'Yes'}")
+st.html('<footer class="site-footer">Photo-based screening provides initial guidance. A qualified structural engineer can assess the wall on site.</footer>')

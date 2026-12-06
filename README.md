@@ -8,16 +8,17 @@ A professional wall crack identification and repair recommendation tool built wi
 - **8 Crack Types**: Hairline, Vertical (minor/major), Stair-Step, Horizontal, Diagonal, Map/Crazing, Thermal
 - **Real Data**: All repair methods, costs, and identification criteria from actual structural engineering sources
 - **No Mock Data**: Every recommendation is based on real industry knowledge
-- **Multiple Outputs**: Annotated visualization, detailed text report, JSON export
+- **Multiple Outputs**: Annotated visualization, PDF inspection report
 
 ## Free Hosting Options
+
+Deploy from the project root with the full repository, including `inspection.css`,
+`wall_viewer.html`, and `.streamlit/config.toml` for the interface and theme.
 
 ### Option 1: Streamlit Cloud (Recommended - Easiest)
 1. Create a free account at [share.streamlit.io](https://share.streamlit.io)
 2. Create a new GitHub repository
-3. Upload these files:
-   - `app.py` (the Streamlit app)
-   - `requirements.txt`
+3. Upload the project files
 4. Connect your GitHub repo to Streamlit Cloud
 5. Deploy with one click!
 
@@ -27,7 +28,7 @@ A professional wall crack identification and repair recommendation tool built wi
 ### Option 2: Hugging Face Spaces
 1. Go to [huggingface.co/spaces](https://huggingface.co/spaces)
 2. Create a new Space (select Streamlit as SDK)
-3. Upload `app.py` and `requirements.txt`
+3. Upload the project files
 4. Deploy instantly
 
 **Pros:** Free forever, great for ML/AI demos, community features
@@ -91,11 +92,6 @@ For a transparent report of held-out accuracy and recall for every crack type:
 ```bash
 python evaluate_model.py
 ```
-
-For physical crack-width measurement, download the calibration marker in the
-app, print it at the selected side length, and place it flat beside the crack.
-Without that in-photo reference, the app intentionally does not claim a width
-in millimetres.
 
 ## Data Sources
 
