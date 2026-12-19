@@ -1,14 +1,8 @@
-"""Train the local wall-crack classifier from Sample_Images.
-
-Usage:
-    python train_model.py
-    python train_model.py --epochs 12 --include-candidates
-"""
+"""Train only on a labeled dataset you own or are permitted to use."""
 from __future__ import annotations
 
 import argparse
 import os
-import random
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,8 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import models, transforms
 
 from crack_ml import CLASS_NAMES, FOLDER_TO_CLASS, MODEL_PATH, PROJECT_DIR
-
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+from training_data import labeled_samples, stratified_split
 
 
 class CrackDataset(Dataset):
@@ -41,48 +34,25 @@ class CrackDataset(Dataset):
             return self.transform(image), target
 
 
-def find_samples(include_candidates: bool):
-    samples = []
-    root = PROJECT_DIR / "Sample_Images"
-    for folder, label in FOLDER_TO_CLASS.items():
-        for path in sorted((root / folder).rglob("*")):
-            if path.suffix.lower() in IMAGE_EXTENSIONS:
-                samples.append((path, CLASS_NAMES.index(label)))
-    if include_candidates:
-        candidate_root = PROJECT_DIR / "data" / "candidate_uploads"
-        for label in CLASS_NAMES:
-            for path in sorted((candidate_root / label).glob("*")) if (candidate_root / label).exists() else []:
-                if path.suffix.lower() in IMAGE_EXTENSIONS:
-                    samples.append((path, CLASS_NAMES.index(label)))
-    return samples
-
-
-def stratified_split(samples, validation_ratio=0.2, seed=42):
-    by_label = {index: [] for index in range(len(CLASS_NAMES))}
-    for sample in samples:
-        by_label[sample[1]].append(sample)
-    train, validation = [], []
-    rng = random.Random(seed)
-    for label_samples in by_label.values():
-        rng.shuffle(label_samples)
-        split_at = max(1, round(len(label_samples) * validation_ratio))
-        validation.extend(label_samples[:split_at])
-        train.extend(label_samples[split_at:])
-    return train, validation
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--include-candidates", action="store_true")
-    parser.add_argument("--resume", action="store_true", help="Continue from models/crack_classifier.pt")
+    parser.add_argument("--dataset", type=Path, required=True, help="A reviewed, labeled dataset directory")
+    parser.add_argument("--output", type=Path, default=PROJECT_DIR / "local_models" / "crack_classifier.pt")
+    parser.add_argument("--pretrained", action="store_true", help="Explicitly download torchvision backbone weights")
     args = parser.parse_args()
     torch.manual_seed(42)
-    samples = find_samples(args.include_candidates)
-    if len(samples) < len(CLASS_NAMES) * 2:
-        raise SystemExit("Not enough labelled images were found in Sample_Images.")
-    train_samples, validation_samples = stratified_split(samples)
+    output = args.output.resolve()
+    if output == MODEL_PATH.resolve() or output.exists():
+        parser.error("Choose a new output file; the legacy checkpoint and existing files will not be overwritten.")
+    if args.epochs < 1 or args.batch_size < 1:
+        parser.error("Epochs and batch size must be positive.")
+    try:
+        samples = labeled_samples(args.dataset, FOLDER_TO_CLASS, CLASS_NAMES)
+        train_samples, validation_samples = stratified_split(samples, len(CLASS_NAMES))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     print(f"Images: {len(samples)} | train: {len(train_samples)} | validation: {len(validation_samples)}")
     print("Class counts:", {CLASS_NAMES[key]: value for key, value in Counter(y for _, y in samples).items()})
 
@@ -98,26 +68,15 @@ def main():
     ])
     train_loader = DataLoader(CrackDataset(train_samples, train_transform), batch_size=args.batch_size, shuffle=True)
     validation_loader = DataLoader(CrackDataset(validation_samples, eval_transform), batch_size=args.batch_size)
-    try:
-        model = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
-    except Exception as error:
-        print(f"Could not fetch pretrained weights ({error}); training without them.")
-        model = models.mobilenet_v3_small(weights=None)
+    weights = models.MobileNet_V3_Small_Weights.DEFAULT if args.pretrained else None
+    model = models.mobilenet_v3_small(weights=weights)
     model.classifier[3] = nn.Linear(model.classifier[3].in_features, len(CLASS_NAMES))
-    resumed_accuracy = -1.0
-    if args.resume and MODEL_PATH.exists():
-        checkpoint = torch.load(MODEL_PATH, map_location="cpu", weights_only=False)
-        if checkpoint.get("class_names") == CLASS_NAMES:
-            model.load_state_dict(checkpoint["model_state_dict"])
-            resumed_accuracy = float(checkpoint.get("validation_accuracy", -1.0))
-            print(f"Resuming model {checkpoint.get('model_version', 'unknown')}")
-    # Transfer learning: the pretrained feature extractor already understands
-    # visual texture and edges; this small dataset trains only the new head.
-    for parameter in model.features.parameters():
-        parameter.requires_grad = False
+    if args.pretrained:
+        for parameter in model.features.parameters():
+            parameter.requires_grad = False
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
-    optimizer = torch.optim.AdamW(model.classifier.parameters(), lr=1e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=1e-3, weight_decay=1e-4)
     # Hairline images outnumber every other class roughly 3:1.  Balanced loss
     # prevents the model from learning to answer "hairline" too often simply
     # because it is the commonest label.
@@ -128,8 +87,8 @@ def main():
         device=device,
     )
     criterion = nn.CrossEntropyLoss(weight=class_weights)
-    best_accuracy = resumed_accuracy
-    best_state = {key: value.cpu() for key, value in model.state_dict().items()}
+    best_accuracy = -1.0
+    best_state = None
     for epoch in range(args.epochs):
         model.train()
         for images, labels in train_loader:
@@ -146,23 +105,17 @@ def main():
         accuracy = correct / max(total, 1)
         print(f"Epoch {epoch + 1}/{args.epochs}: validation accuracy {accuracy:.1%}")
         if accuracy > best_accuracy:
-            best_accuracy, best_state = accuracy, {key: value.cpu() for key, value in model.state_dict().items()}
-        # Persist after every epoch so an interrupted local or hosted job keeps
-        # its best completed state. The app independently enforces its quality
-        # gate before it can use this checkpoint.
-        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+            best_accuracy, best_state = accuracy, {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation protects an existing local checkpoint.
+    with output.open("xb") as f:
         torch.save({
             "model_state_dict": best_state, "class_names": CLASS_NAMES,
             "validation_accuracy": best_accuracy, "training_images": len(samples),
             "model_version": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-        }, MODEL_PATH)
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
-        "model_state_dict": best_state, "class_names": CLASS_NAMES,
-        "validation_accuracy": best_accuracy, "training_images": len(samples),
-        "model_version": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-    }, MODEL_PATH)
-    print(f"Saved {MODEL_PATH} (best validation accuracy: {best_accuracy:.1%})")
+        }, f)
+    print(f"Saved {output} (validation split accuracy: {best_accuracy:.1%}; not an independent benchmark)")
+
 
 
 if __name__ == "__main__":

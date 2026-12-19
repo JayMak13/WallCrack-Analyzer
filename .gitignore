@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.streamlit/secrets.toml
+.torch/
+local_models/
+Sample_Images/
+data/
+*.pt
+*.pth
+examples/demo_wall.png

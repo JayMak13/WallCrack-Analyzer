@@ -1,40 +1,35 @@
-"""Local ML utilities for wall-crack classification.
-
-The model is deliberately optional at runtime.  If PyTorch or a trained model
-is unavailable, callers can continue using the application's rule-based
-analyser.
-"""
+"""Optional offline inference with an explicitly trusted local checkpoint."""
 from __future__ import annotations
 
-import hashlib
-import json
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from hashlib import sha256
+from io import BytesIO
+import math
+import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Optional
+import zipfile
 
 try:
     import torch
     from PIL import Image
     from torchvision import models, transforms
     TORCH_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError, RuntimeError, AttributeError):
     TORCH_AVAILABLE = False
 
-
 PROJECT_DIR = Path(__file__).resolve().parent
+# This path remains the offline trainer's output, not a runtime default.
 MODEL_PATH = PROJECT_DIR / "models" / "crack_classifier.pt"
 MIN_DEPLOYMENT_VALIDATION_ACCURACY = 0.75
+MAX_CHECKPOINT_BYTES = 24 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+MIN_TORCH_VERSION = (2, 15, 0)
 CLASS_NAMES = [
-    "diagonal",
-    "hairline_shrinkage",
-    "horizontal",
-    "map_crazing",
-    "stair_step",
-    "vertical_settlement_minor",
+    "diagonal", "hairline_shrinkage", "horizontal", "map_crazing",
+    "stair_step", "vertical_settlement_minor",
 ]
-
-# Dataset folder names are intentionally separate from user-facing/knowledge-base
-# names, so these can evolve independently.
 FOLDER_TO_CLASS = {
     "DIAGONAL OR INCLINED": "diagonal",
     "HAIRLINE": "hairline_shrinkage",
@@ -54,79 +49,91 @@ def build_model(class_count: int):
     return model
 
 
-def predict_image(image_path: str | Path, model_path: Path = MODEL_PATH) -> Optional[Dict[str, Any]]:
-    """Classify one image; return None when no local model is ready."""
-    if not TORCH_AVAILABLE or not model_path.exists():
+def _trusted_payload() -> bytes | None:
+    configured = os.environ.get("WALLCRACK_TRUSTED_MODEL", "")
+    fingerprint = os.environ.get("WALLCRACK_TRUSTED_MODEL_SHA256", "").lower()
+    if not configured or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         return None
-    try:
-        checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
-        # Never put an unproven training run in front of the established rules.
-        # The trainer records held-out validation accuracy in every checkpoint.
-        if checkpoint.get("validation_accuracy", 0.0) < MIN_DEPLOYMENT_VALIDATION_ACCURACY:
+    path = Path(configured).expanduser()
+    if not path.is_absolute() or path.suffix.lower() not in {".pt", ".pth"}:
+        return None
+    path = path.resolve(strict=True)
+    if path == MODEL_PATH.resolve() or not path.is_file():
+        return None
+    if MODEL_PATH.exists() and path.samefile(MODEL_PATH):
+        return None
+    with path.open("rb") as source:
+        data = source.read(MAX_CHECKPOINT_BYTES + 1)
+    if not data or len(data) > MAX_CHECKPOINT_BYTES or sha256(data).hexdigest() != fingerprint:
+        return None
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if not entries or len(entries) > 1200 or sum(x.file_size for x in entries) > MAX_ARCHIVE_BYTES:
             return None
-        class_names = checkpoint.get("class_names", CLASS_NAMES)
-        model = build_model(len(class_names))
-        model.load_state_dict(checkpoint["model_state_dict"])
-        model.eval()
+        if any(Path(x.filename).name in {"constants.pkl", "byteorder.pkl"} or
+               "/code/" in x.filename for x in entries):
+            return None  # Do not pass a TorchScript bundle into torch.load.
+    return data
+
+
+def _load_trusted_model():
+    if not TORCH_AVAILABLE:
+        return None
+    release = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:\+[^\s]+)?$", str(torch.__version__))
+    if not release or tuple(map(int, release.groups())) < MIN_TORCH_VERSION:
+        return None
+    payload = _trusted_payload()
+    if payload is None:
+        return None
+    checkpoint = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, Mapping) or checkpoint.get("class_names") != CLASS_NAMES:
+        return None
+    accuracy = checkpoint.get("validation_accuracy")
+    if type(accuracy) not in (float, int) or not math.isfinite(accuracy) or not MIN_DEPLOYMENT_VALIDATION_ACCURACY <= accuracy <= 1:
+        return None
+    version = checkpoint.get("model_version")
+    if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", version):
+        return None
+    state = checkpoint.get("model_state_dict")
+    model = build_model(len(CLASS_NAMES))
+    expected = model.state_dict()
+    if not isinstance(state, Mapping) or state.keys() != expected.keys():
+        return None
+    for k, tensor in state.items():
+        ref = expected[k]
+        if (type(tensor) is not torch.Tensor or tensor.layout != torch.strided or
+                tensor.device.type != "cpu" or tensor.shape != ref.shape or tensor.dtype != ref.dtype or
+                (tensor.is_floating_point() and not torch.isfinite(tensor).all().item())):
+            return None
+    model.load_state_dict(state, strict=True)
+    model.eval()
+    return model, version
+
+
+def predict_image(image) -> Optional[dict[str, Any]]:
+    """Classify an in-memory process image; failure keeps geometric mode usable."""
+    try:
+        loaded = _load_trusted_model()
+        if loaded is None:
+            return None
+        model, version = loaded
         transform = transforms.Compose([
-            transforms.Resize(160),
-            transforms.CenterCrop(128),
-            transforms.ToTensor(),
+            transforms.Resize(160), transforms.CenterCrop(128), transforms.ToTensor(),
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
-        with Image.open(image_path).convert("RGB") as image:
-            batch = transform(image).unsqueeze(0)
+        if isinstance(image, (str, Path)):
+            with Image.open(image) as source:
+                batch = transform(source.convert("RGB")).unsqueeze(0)
+        else:
+            batch = transform(image.convert("RGB")).unsqueeze(0)
         with torch.inference_mode():
-            probabilities = torch.softmax(model(batch)[0], dim=0).tolist()
-        ranked = sorted(enumerate(probabilities), key=lambda item: item[1], reverse=True)
-        best_index, confidence = ranked[0]
+            scores = torch.softmax(model(batch)[0], dim=0).tolist()
+        if len(scores) != len(CLASS_NAMES) or any(not math.isfinite(x) or not 0 <= x <= 1 for x in scores):
+            return None
+        best = max(range(len(scores)), key=scores.__getitem__)
         return {
-            "primary_type": class_names[best_index],
-            "primary_confidence": float(confidence),
-            "all_scores": {class_names[index]: float(score) for index, score in ranked},
-            "reasoning": "Classification from the locally trained image model.",
-            "model_version": checkpoint.get("model_version", "unknown"),
+            "primary_type": CLASS_NAMES[best], "primary_confidence": float(scores[best]),
+            "model_version": version,
         }
     except Exception:
-        # Inference must never prevent the established analyser from working.
         return None
-
-
-def save_high_confidence_candidate(
-    image_path: str | Path,
-    classification: Dict[str, Any],
-    threshold: float = 0.95,
-) -> bool:
-    """Privately queue a high-confidence prediction for later batch retraining.
-
-    These images are *not* added to the active training set automatically.
-    ``train_model.py --include-candidates`` is an explicit, offline promotion
-    step and still retains the original labelled dataset.
-    """
-    if classification.get("primary_confidence", 0) < threshold:
-        return False
-    label = classification.get("primary_type")
-    if label not in CLASS_NAMES:
-        return False
-    source = Path(image_path)
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    destination = PROJECT_DIR / "data" / "candidate_uploads" / label / f"{digest}.png"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        return False
-    try:
-        with Image.open(source).convert("RGB") as image:
-            image.save(destination, "PNG", optimize=True)
-        record = {
-            "file": str(destination.relative_to(PROJECT_DIR)).replace("\\", "/"),
-            "predicted_label": label,
-            "confidence": round(float(classification["primary_confidence"]), 6),
-            "model_version": classification.get("model_version", "rule-based"),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        with (destination.parent.parent / "manifest.jsonl").open("a", encoding="utf-8") as manifest:
-            manifest.write(json.dumps(record) + "\n")
-        return True
-    except Exception:
-        destination.unlink(missing_ok=True)
-        return False

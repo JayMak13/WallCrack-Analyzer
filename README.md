@@ -1,117 +1,48 @@
 # Wall Crack Analyzer
 
-A professional wall crack identification and repair recommendation tool built with pure Python computer vision and real structural engineering data.
+A local Streamlit tool for documenting visible crack patterns in wall photos. Load a photo, review the suggested visual pattern, and export a PDF record. The default image analysis does not need a trained model, a dataset, a GPU, or an API key.
 
-## Features
+**A photo is not a structural inspection.** This tool cannot determine a crack's cause, severity, whether a building is safe, or how to repair it. Consult a qualified structural professional if you are concerned. Any calibrated length or width is an estimate, not an engineering measurement.
 
-- **Image Analysis**: Uses Sobel edge detection, PCA orientation analysis, and connected component analysis
-- **8 Crack Types**: Hairline, Vertical (minor/major), Stair-Step, Horizontal, Diagonal, Map/Crazing, Thermal
-- **Real Data**: All repair methods, costs, and identification criteria from actual structural engineering sources
-- **No Mock Data**: Every recommendation is based on real industry knowledge
-- **Multiple Outputs**: Annotated visualization, PDF inspection report
+## Run locally
 
-## Free Hosting Options
+Use Python 3.11 or 3.12. From the repository root:
 
-Deploy from the project root with the full repository, including `inspection.css`,
-`wall_viewer.html`, and `.streamlit/config.toml` for the interface and theme.
-
-### Option 1: Streamlit Cloud (Recommended - Easiest)
-1. Create a free account at [share.streamlit.io](https://share.streamlit.io)
-2. Create a new GitHub repository
-3. Upload the project files
-4. Connect your GitHub repo to Streamlit Cloud
-5. Deploy with one click!
-
-**Pros:** Free forever, custom domain support, automatic HTTPS
-**Cons:** Public repos only (for free tier), sleeps after inactivity
-
-### Option 2: Hugging Face Spaces
-1. Go to [huggingface.co/spaces](https://huggingface.co/spaces)
-2. Create a new Space (select Streamlit as SDK)
-3. Upload the project files
-4. Deploy instantly
-
-**Pros:** Free forever, great for ML/AI demos, community features
-**Cons:** GPU limited on free tier (not needed for this app)
-
-### Option 3: Render
-1. Go to [render.com](https://render.com)
-2. Create a new Web Service
-3. Connect your GitHub repo
-4. Set build command: `pip install -r requirements.txt`
-5. Set start command: `streamlit run app.py --server.port $PORT`
-
-**Pros:** Always on (no sleep), supports private repos
-**Cons:** Free tier has some limitations
-
-### Option 4: PythonAnywhere
-1. Go to [pythonanywhere.com](https://pythonanywhere.com)
-2. Upload files via web interface
-3. Install dependencies: `pip install -r requirements.txt`
-4. Run with custom WSGI configuration
-
-**Pros:** Free tier available, good for learning
-**Cons:** Limited bandwidth, no persistent processes on free tier
-
-## Local Development
-
-```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Run the app
-streamlit run app.py
-
-# The supported interface is the Streamlit application above.
-# wall_crack_analyzer.py is a legacy prototype and is not used for deployment.
+```sh
+python -m venv .venv
+# macOS/Linux
+source .venv/bin/activate
+# Windows PowerShell: use .venv\Scripts\Activate.ps1 instead
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
-## Local image-learning model
+Open the local URL that Streamlit prints. If the PowerShell script is blocked, you can skip activation and run `.venv\Scripts\python.exe -m pip install -r requirements.txt` and `.venv\Scripts\python.exe -m streamlit run app.py` directly.
 
-The application can use a locally trained MobileNetV3 image classifier for the
-six labelled crack categories. It does not use a paid API or an LLM.
+## Try it without sharing a real photo
 
-```bash
-# Train from Sample_Images and write models/crack_classifier.pt
-python train_model.py
-
-# Later, include high-confidence collected upload candidates in a new run
-python train_model.py --include-candidates
+```sh
+python examples/make_demo_photo.py
 ```
 
-The folder names in `Sample_Images` are the initial labels. During normal use,
-the app automatically saves only very high-confidence model predictions to
-`data/candidate_uploads`; users are not asked to confirm results. Candidates
-are held for a later batch training run and are never added to the active model
-immediately. A model is used by the app only after it reaches the built-in
-held-out validation threshold of 75%; otherwise the existing geometric analyser stays
-active as the safe fallback.
+Upload `examples/demo_wall.png` in the interface and run the analysis. Check the suggested visual pattern and try downloading a PDF. The generated picture is a synthetic smoke-test input, not a real wall photo or an accuracy benchmark.
 
-For a transparent report of held-out accuracy and recall for every crack type:
+This release does not display physical crack dimensions. A photo without a known scale in the same plane cannot establish reliable dimensions. Treat these results as visual observations, not a safety assessment.
 
-```bash
-python evaluate_model.py
-```
+## Photos and optional machine learning
 
-## Data Sources
+The supported app does not save uploaded photos to disk or collect them for retraining. It keeps the image and result in the active session for display and export. A PDF you explicitly download can contain the photo. If you run Streamlit on a remote machine, the uploaded photo is processed on that machine; do not treat a hosted instance as private by default.
 
-All crack identification data and repair recommendations are based on real structural engineering sources:
+The optional ML mode is off by default. Use only checkpoints you trained yourself or obtained from a source you trust and independently reviewed. See [data and model provenance](DATA_AND_MODELS.md) for the extra installation, setup, and dataset format.
 
-- The Basement Guide (foundation crack types)
-- JLB Foundation & Waterproofing (severity framework)
-- Black Birch Contracting (structural vs non-structural)
-- Golden Bay Foundation Builders (width thresholds)
-- Dalinghaus Construction (settlement identification)
-- AZTA Engineering (forensic crack pattern analysis)
-- ARDEX ENDURA (repair methods and materials)
-- Mainmark (underpinning costs 2025)
-- AquaGuard Injection (epoxy vs polyurethane)
-- Stratum Repair (injection method selection)
+## Contributing
 
-## Disclaimer
+Start with [CONTRIBUTING.md](CONTRIBUTING.md). Helpful contributions include reproducible bugs, calibration edge cases, accessible reporting, and evaluation using properly licensed data.
 
-This tool is based on image processing and structural engineering knowledge. It is **NOT** a substitute for professional structural assessment. Always consult a licensed structural engineer for definitive evaluation of wall cracks.
+## Verification
 
-## License
+Run `python -m unittest discover -v` to exercise the automated checks. The tests use synthetic inputs, do not download models, and do not require paid services.
 
-MIT License
+## Licensing status
+
+The earlier README named MIT, but the repository does not include a standalone license file. The code license and the separate rights for datasets and model weights should be documented before redistribution. Do not infer a dataset or checkpoint license from the README.
